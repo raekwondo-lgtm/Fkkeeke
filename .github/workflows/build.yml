@@ -44,8 +44,8 @@ jobs:
                   applicationId = "com.verrou.app"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "1.1"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -104,11 +104,13 @@ jobs:
           package com.verrou.app
 
           import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
           import android.view.KeyEvent
           import android.view.accessibility.AccessibilityEvent
 
           object LockState {
               var locked = false
+              var connected = false
               var unlock: (() -> Unit)? = null
           }
 
@@ -116,11 +118,28 @@ jobs:
               private var count = 0
               private var last = 0L
 
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  LockState.connected = true
+              }
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  LockState.connected = false
+                  LockState.unlock?.invoke()
+                  return super.onUnbind(intent)
+              }
+
+              override fun onDestroy() {
+                  LockState.connected = false
+                  super.onDestroy()
+              }
+
               override fun onKeyEvent(e: KeyEvent): Boolean {
                   if (!LockState.locked) return false
-                  if (e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && e.action == KeyEvent.ACTION_DOWN) {
+                  if (e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN &&
+                      e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) {
                       val now = System.currentTimeMillis()
-                      count = if (now - last < 2000) count + 1 else 1
+                      count = if (now - last < 3000) count + 1 else 1
                       last = now
                       if (count >= 5) {
                           count = 0
@@ -142,16 +161,26 @@ jobs:
           import android.content.pm.ServiceInfo
           import android.graphics.PixelFormat
           import android.os.Build
+          import android.os.Handler
           import android.os.IBinder
+          import android.os.Looper
           import android.view.Gravity
           import android.view.View
           import android.view.WindowManager
           import android.widget.ImageButton
+          import android.widget.Toast
 
           class OverlayService : Service() {
+              companion object {
+                  // Deblocage automatique de securite (10 minutes)
+                  const val AUTO_UNLOCK_MS = 10 * 60 * 1000L
+              }
+
               private lateinit var wm: WindowManager
               private var button: View? = null
               private var shield: View? = null
+              private val handler = Handler(Looper.getMainLooper())
+              private val autoUnlock = Runnable { unlock() }
 
               override fun onBind(i: Intent?): IBinder? = null
 
@@ -190,6 +219,12 @@ jobs:
 
               private fun lock() {
                   if (shield != null) return
+                  if (!LockState.connected) {
+                      Toast.makeText(this,
+                          "Active d'abord le service Verrou dans Accessibilite",
+                          Toast.LENGTH_LONG).show()
+                      return
+                  }
                   button?.visibility = View.GONE
                   val v = View(this).apply {
                       setBackgroundColor(0x01000000)
@@ -212,9 +247,11 @@ jobs:
                   wm.addView(v, p)
                   shield = v
                   LockState.locked = true
+                  handler.postDelayed(autoUnlock, AUTO_UNLOCK_MS)
               }
 
               private fun unlock() {
+                  handler.removeCallbacks(autoUnlock)
                   shield?.let { wm.removeView(it) }
                   shield = null
                   button?.visibility = View.VISIBLE
@@ -222,6 +259,7 @@ jobs:
               }
 
               override fun onDestroy() {
+                  handler.removeCallbacks(autoUnlock)
                   shield?.let { wm.removeView(it) }
                   button?.let { wm.removeView(it) }
                   LockState.locked = false
@@ -246,6 +284,8 @@ jobs:
           import android.widget.Toast
 
           class MainActivity : Activity() {
+              private lateinit var status: TextView
+
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
                   if (Build.VERSION.SDK_INT >= 33) {
@@ -259,6 +299,11 @@ jobs:
                       text = "Verrou tactile\n5 appuis sur Volume bas = deblocage"
                       textSize = 18f
                   })
+                  status = TextView(this).apply {
+                      textSize = 16f
+                      setPadding(0, 32, 0, 32)
+                  }
+                  box.addView(status)
                   fun btn(t: String, a: () -> Unit) {
                       box.addView(Button(this).apply {
                           text = t
@@ -283,6 +328,15 @@ jobs:
                       stopService(Intent(this, OverlayService::class.java))
                   }
                   setContentView(box)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  status.text = if (LockState.connected) {
+                      "Service d'accessibilite : ACTIF"
+                  } else {
+                      "Service d'accessibilite : INACTIF (etape 2)"
+                  }
               }
           }
           EOF
