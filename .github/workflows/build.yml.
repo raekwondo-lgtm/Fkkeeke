@@ -1,0 +1,296 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Creer le projet
+        run: |
+          P=app/src/main
+          mkdir -p $P/java/com/verrou/app $P/res/xml $P/res/values
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Verrou"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          echo "org.gradle.jvmargs=-Xmx2g" > gradle.properties
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.verrou.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.verrou.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > $P/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application
+                  android:label="Verrou"
+                  android:icon="@android:drawable/ic_lock_lock"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".OverlayService"
+                      android:foregroundServiceType="specialUse"
+                      android:exported="false">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="overlay"/>
+                  </service>
+                  <service android:name=".VolumeService"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService"/>
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/volume_service"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > $P/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="desc">Detecte les 5 appuis sur Volume bas pour debloquer</string>
+          </resources>
+          EOF
+          cat > $P/res/xml/volume_service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFlags="flagRequestFilterKeyEvents"
+              android:canRequestFilterKeyEvents="true"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:description="@string/desc"/>
+          EOF
+          cat > $P/java/com/verrou/app/VolumeService.kt <<'EOF'
+          package com.verrou.app
+
+          import android.accessibilityservice.AccessibilityService
+          import android.view.KeyEvent
+          import android.view.accessibility.AccessibilityEvent
+
+          object LockState {
+              var locked = false
+              var unlock: (() -> Unit)? = null
+          }
+
+          class VolumeService : AccessibilityService() {
+              private var count = 0
+              private var last = 0L
+
+              override fun onKeyEvent(e: KeyEvent): Boolean {
+                  if (!LockState.locked) return false
+                  if (e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && e.action == KeyEvent.ACTION_DOWN) {
+                      val now = System.currentTimeMillis()
+                      count = if (now - last < 2000) count + 1 else 1
+                      last = now
+                      if (count >= 5) {
+                          count = 0
+                          LockState.unlock?.invoke()
+                      }
+                  }
+                  return true
+              }
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+          }
+          EOF
+          cat > $P/java/com/verrou/app/OverlayService.kt <<'EOF'
+          package com.verrou.app
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
+          import android.os.Build
+          import android.os.IBinder
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.ImageButton
+
+          class OverlayService : Service() {
+              private lateinit var wm: WindowManager
+              private var button: View? = null
+              private var shield: View? = null
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(
+                      NotificationChannel("lock", "Verrou", NotificationManager.IMPORTANCE_MIN))
+                  val n = Notification.Builder(this, "lock")
+                      .setSmallIcon(android.R.drawable.ic_lock_lock)
+                      .setContentTitle("Verrou pret").build()
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(1, n)
+                  }
+                  LockState.unlock = { unlock() }
+                  showButton()
+              }
+
+              private fun showButton() {
+                  val b = ImageButton(this).apply {
+                      setImageResource(android.R.drawable.ic_lock_lock)
+                      setBackgroundColor(0x88000000.toInt())
+                      setOnClickListener { lock() }
+                  }
+                  val p = WindowManager.LayoutParams(
+                      140, 140,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+                  wm.addView(b, p)
+                  button = b
+              }
+
+              private fun lock() {
+                  if (shield != null) return
+                  button?.visibility = View.GONE
+                  val v = View(this).apply {
+                      setBackgroundColor(0x01000000)
+                      setOnTouchListener { _, _ -> true }
+                  }
+                  val p = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      p.layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                  }
+                  wm.addView(v, p)
+                  shield = v
+                  LockState.locked = true
+              }
+
+              private fun unlock() {
+                  shield?.let { wm.removeView(it) }
+                  shield = null
+                  button?.visibility = View.VISIBLE
+                  LockState.locked = false
+              }
+
+              override fun onDestroy() {
+                  shield?.let { wm.removeView(it) }
+                  button?.let { wm.removeView(it) }
+                  LockState.locked = false
+                  LockState.unlock = null
+                  super.onDestroy()
+              }
+          }
+          EOF
+          cat > $P/java/com/verrou/app/MainActivity.kt <<'EOF'
+          package com.verrou.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                  }
+                  box.addView(TextView(this).apply {
+                      text = "Verrou tactile\n5 appuis sur Volume bas = deblocage"
+                      textSize = 18f
+                  })
+                  fun btn(t: String, a: () -> Unit) {
+                      box.addView(Button(this).apply {
+                          text = t
+                          setOnClickListener { a() }
+                      })
+                  }
+                  btn("1. Autoriser l'affichage par-dessus") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:$packageName")))
+                  }
+                  btn("2. Activer l'accessibilite") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+                  btn("3. Afficher le bouton") {
+                      if (Settings.canDrawOverlays(this)) {
+                          startForegroundService(Intent(this, OverlayService::class.java))
+                      } else {
+                          Toast.makeText(this, "Fais d'abord l'etape 1", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  btn("Retirer le bouton") {
+                      stopService(Intent(this, OverlayService::class.java))
+                  }
+                  setContentView(box)
+              }
+          }
+          EOF
+      - name: Licences SDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+      - name: Compiler
+        run: gradle assembleDebug --no-daemon
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
